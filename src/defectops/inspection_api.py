@@ -27,6 +27,7 @@ from defectops.padim_inspection import (
     validate_expected_model,
 )
 from defectops.review_registration import ReviewRegistration
+from defectops.review_target import FILE as TARGET_FILE, RESEARCH, read_target, write_target
 
 
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
@@ -44,10 +45,11 @@ ARTIFACT_KEYS = {
 }
 
 
-def _failure_record(output_path: Path, error_type: str, message: str) -> dict[str, Any]:
+def _failure_record(output_path: Path, error_type: str, message: str, *, target: str | None) -> dict[str, Any]:
     """Persist an API-boundary failure without ever emitting a PASS decision."""
     now = datetime.now(timezone.utc).isoformat()
     output_path.mkdir(parents=True, exist_ok=False)
+    write_target(output_path, target)
     record = {
         "schema_version": 1,
         "status": "INSPECTION_FAILED",
@@ -71,6 +73,8 @@ def _inspection_directory(root: Path, inspection_id: str) -> Path:
             raise ValueError("non-canonical inspection ID")
     except (ValueError, AttributeError) as exc:
         raise HTTPException(status_code=404, detail="Inspection not found") from exc
+    if (root / inspection_id).is_symlink():
+        raise HTTPException(status_code=404, detail="Inspection not found")
     directory = (root / inspection_id).resolve()
     try:
         directory.relative_to(root)
@@ -92,7 +96,11 @@ def create_app(
 ) -> FastAPI:
     """Create a local inspection app; load and validate the model only at startup."""
     project_root = Path(__file__).resolve().parents[2]
-    artifact_root = (output_root or project_root / "artifacts" / "inspections").resolve()
+    default_root = (project_root / "artifacts" / "inspections").resolve()
+    research_mode = review_database is None
+    artifact_root = (output_root or (default_root / RESEARCH if research_mode else default_root)).resolve()
+    if output_root is None and research_mode and artifact_root != default_root / RESEARCH:
+        raise ValueError("Invalid research output directory")
     fit_path = fit_run.resolve()
     evaluation_path = evaluation.resolve()
     registration = ReviewRegistration(artifact_root, review_database) if review_database is not None else None
@@ -119,6 +127,21 @@ def create_app(
             app.state.runtime = None
 
     app = FastAPI(title="DefectOps local PatchCore inspection", lifespan=lifespan)
+
+    def lookup(inspection_id: str) -> Path:
+        try:
+            return _inspection_directory(artifact_root, inspection_id)
+        except HTTPException:
+            # Historical gallery links predate separation of the output directories.
+            if not research_mode or output_root is not None:
+                raise
+            legacy = _inspection_directory(default_root, inspection_id)
+            try:
+                if read_target(legacy) not in (None, RESEARCH):
+                    raise HTTPException(status_code=404, detail="Inspection not found")
+            except (OSError, ValueError) as exc:
+                raise HTTPException(status_code=409, detail="Invalid review target") from exc
+            return legacy
 
     async def finish(record: dict, status_code: int) -> JSONResponse:
         response = dict(record)
@@ -156,16 +179,17 @@ def create_app(
     async def inspect(request: Request) -> JSONResponse:
         inspection_id = uuid4().hex
         output_path = artifact_root / inspection_id
+        target = None if registration is None else registration.store_id
         content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
         if content_type != "image/png":
             failure = _failure_record(
-                output_path, "UnsupportedMediaType", "Expected Content-Type: image/png"
+                output_path, "UnsupportedMediaType", "Expected Content-Type: image/png", target=target
             )
             return await finish(failure, 415)
         declared_size = request.headers.get("content-length", "")
         if declared_size.isdecimal() and int(declared_size) > MAX_UPLOAD_BYTES:
             failure = _failure_record(
-                output_path, "InputTooLarge", "Input PNG exceeds the 50 MiB safety limit"
+                output_path, "InputTooLarge", "Input PNG exceeds the 50 MiB safety limit", target=target
             )
             return await finish(failure, 413)
 
@@ -181,13 +205,14 @@ def create_app(
                                 output_path,
                                 "InputTooLarge",
                                 "Input PNG exceeds the 50 MiB safety limit",
+                                target=target,
                             )
                             return await finish(failure, 413)
                         stream.write(chunk)
             except Exception as exc:
                 if output_path.exists():
                     raise
-                failure = _failure_record(output_path, type(exc).__name__, str(exc))
+                failure = _failure_record(output_path, type(exc).__name__, str(exc), target=target)
                 return await finish(failure, 400)
 
             args = argparse.Namespace(
@@ -195,6 +220,7 @@ def create_app(
                 fit_run=fit_path,
                 evaluation=evaluation_path,
                 output=output_path,
+                review_target=target,
             )
             try:
                 async with request.app.state.inspection_lock:
@@ -206,23 +232,25 @@ def create_app(
                         input_source="api-upload",
                     )
             except InputValidationError:
-                failure = read_json(output_path / "inspection.json")
-                return await finish(failure, 422)
+                result = read_json(output_path / "inspection.json")
+                status_code = 422
             except Exception:
                 # The inspection runner writes a detailed failure record to disk.
-                return await finish(
-                    {
-                        "status": "INSPECTION_FAILED",
-                        "inspection_id": inspection_id,
-                        "automatic_pass": False,
-                        "automatic_pass_allowed": False,
-                    }, 500,
-                )
-        return await finish(result, 201)
+                result = {"status": "INSPECTION_FAILED", "inspection_id": inspection_id,
+                          "automatic_pass": False, "automatic_pass_allowed": False}
+                status_code = 500
+            else:
+                status_code = 201
+            # Alternative runners may only write an inspection.json. Only attach
+            # an intent to the new output of this request, never during recovery.
+            if (inspection_runner is not run_inspection and output_path.is_dir()
+                    and not output_path.is_symlink() and not (output_path / TARGET_FILE).exists()):
+                write_target(output_path, target)
+        return await finish(result, status_code)
 
     @app.get("/v1/inspections/{inspection_id}")
     async def get_inspection(inspection_id: str) -> dict[str, Any]:
-        directory = _inspection_directory(artifact_root, inspection_id)
+        directory = lookup(inspection_id)
         try:
             path = _safe_named_file(directory, "inspection.json")
         except (FileNotFoundError, ValueError) as exc:
@@ -238,14 +266,14 @@ def create_app(
             raise HTTPException(status_code=409, detail="Review registration is disabled")
         _inspection_directory(artifact_root, inspection_id)
         state = await run_in_threadpool(registration.inspect, inspection_id, register=True)
-        code = {'REGISTERED': 200, 'PENDING': 503, 'BLOCKED': 409}[state['status']]
+        code = {'REGISTERED': 200, 'PENDING': 503, 'BLOCKED': 409, 'EXCLUDED': 409}[state['status']]
         return JSONResponse(status_code=code, content=state)
 
     @app.get("/v1/inspections/{inspection_id}/artifacts/{filename}")
     async def get_artifact(inspection_id: str, filename: str) -> FileResponse:
         if filename not in ARTIFACT_CONTENT_TYPES:
             raise HTTPException(status_code=404, detail="Artifact not found")
-        directory = _inspection_directory(artifact_root, inspection_id)
+        directory = lookup(inspection_id)
         try:
             record_path = _safe_named_file(directory, "inspection.json")
             artifact_path = _safe_named_file(directory, filename)

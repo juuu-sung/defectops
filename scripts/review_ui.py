@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import io
 import os
+import sqlite3
 import sys
 from datetime import date, datetime
 from pathlib import Path
@@ -100,7 +101,7 @@ def _render_mock_workflow(store: ReviewStore, inspection_id: str, item: dict) ->
                 )
                 st.session_state[f"saved_message_{inspection_id}"] = "모의 조치 초안을 저장했습니다."
                 st.rerun()
-            except (FileNotFoundError, KeyError, OSError, ValueError) as exc:
+            except (KeyError, OSError, ValueError, sqlite3.Error) as exc:
                 st.error(f"모의 조치 초안 저장 실패: {exc}")
         return
 
@@ -148,7 +149,7 @@ def _render_mock_workflow(store: ReviewStore, inspection_id: str, item: dict) ->
                 )
                 st.session_state[f"saved_message_{inspection_id}"] = "모의 승인 상태를 저장했습니다."
                 st.rerun()
-            except (FileNotFoundError, KeyError, OSError, ValueError) as exc:
+            except (KeyError, OSError, ValueError, sqlite3.Error) as exc:
                 st.error(f"모의 승인 상태 저장 실패: {exc}")
         return
 
@@ -186,7 +187,7 @@ def _render_mock_workflow(store: ReviewStore, inspection_id: str, item: dict) ->
                 )
                 st.session_state[f"saved_message_{inspection_id}"] = "로컬 모의 티켓을 발행했습니다."
                 st.rerun()
-            except (FileNotFoundError, KeyError, OSError, ValueError) as exc:
+            except (KeyError, OSError, ValueError, sqlite3.Error) as exc:
                 st.error(f"로컬 모의 티켓 발행 실패: {exc}")
         return
 
@@ -207,11 +208,9 @@ def render() -> None:
 
     store = ReviewStore(DB_PATH)
     try:
-        if DB_PATH.is_file():
-            store.initialize()
         rows = store.list_inspections()
-    except (FileNotFoundError, OSError, ValueError) as exc:
-        st.error("검토 저장소를 열 수 없습니다. 먼저 로컬 DB를 초기화하고 검사 산출물을 등록하세요.")
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        st.error("검토 DB를 열 수 없습니다. 경로와 잠금 상태를 확인하세요. 이전 검토 DB는 백업 후 명시적으로 이관하세요.")
         st.code(str(exc))
         return
     if not rows:
@@ -227,7 +226,7 @@ def render() -> None:
     )
     try:
         case = load_review_case(store, inspection_id)
-    except (FileNotFoundError, KeyError, OSError, ValueError) as exc:
+    except (KeyError, OSError, ValueError, sqlite3.Error) as exc:
         st.error("산출물 무결성 검증에 실패했습니다. 이미지 표시와 검토 저장을 중단합니다.")
         st.code(str(exc))
         return
@@ -324,7 +323,7 @@ def render() -> None:
                     f"검토 의견을 revision {event['revision']}로 기록했습니다."
                 )
                 st.rerun()
-            except (FileNotFoundError, KeyError, OSError, ValueError) as exc:
+            except (KeyError, OSError, ValueError, sqlite3.Error) as exc:
                 st.error(f"검토 저장 실패: {exc}")
 
     st.subheader("검토 이력")
@@ -446,7 +445,7 @@ def render() -> None:
                 f"모의 SOP 근거를 검토 revision {event['review_revision']}에 연결했습니다."
             )
             st.rerun()
-        except (FileNotFoundError, KeyError, OSError, ValueError) as exc:
+        except (KeyError, OSError, ValueError, sqlite3.Error) as exc:
             st.error(f"모의 SOP 근거 연결 저장 실패: {exc}")
 
 

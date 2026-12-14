@@ -67,11 +67,29 @@ $inspection.review_registration | ConvertTo-Json
 
 같은 컴퓨터의 브라우저에서 `http://127.0.0.1:8501`을 연다. API 응답의 검사 ID가 목록에 있고 이미지가 표시되는지 확인한다. 별도 `import` 명령은 필요 없다. 연구실 단일 사례의 확인 결과는 위 표에 기록했으며, 다른 환경에서도 같은 순서로 확인한다.
 
+## 검토 DB 확인과 명시적 이관
+
+검토 DB v4는 고유한 저장소 ID를 갖는다. 서버는 새 경로에서 처음 시작할 때만 DB를 만들고 기존 파일은 종류와 구조부터 확인한다. Streamlit과 조회 명령은 DB를 만들거나 이관하지 않는다. MPI 입력 DB·다른 앱의 DB·불완전한 스키마는 열 수 없다.
+
+v1~v3를 사용하던 장비에서는 서버와 UI를 종료하고 SQLite 백업과 검사 폴더를 보존한다. 기존 검토 DB 경로를 확인한 뒤 프로젝트 루트에서 다음 명령으로 이관한다. 새 DB 생성과 구버전 이관은 같은 명령을 사용한다. 검사·의견·근거·승인·티켓의 기존 행은 유지된다.
+
+```sh
+python scripts/review_inspections.py --db artifacts/review/reviews.sqlite3 init
+python scripts/register_api_inspection.py --review-db artifacts/review/reviews.sqlite3 --preview
+```
+
+미리보기는 검사 ID와 상태만 출력하고 등록을 시도하지 않는다. 기존 검사 폴더를 그대로 둔 채 DB를 새로 만들면 다른 ID가 발급된다. 원래 DB로 대상 검사를 복구하려면 그 DB의 백업을 사용한다. 백업 복제본은 동일한 저장소 ID를 유지한다.
+
+- 새 API 검사는 검사 폴더의 `review-target.json`에 대상 DB ID를 기록한다. 경로와 사람의 이름은 이 파일에 저장하지 않는다.
+- `--no-review-registration`은 기본적으로 `artifacts/inspections/research/<id>/`에 결과를 남기고 대상을 null로 기록한다. 나중에 등록을 켜도 자동 또는 수동 등록되지 않는다. 연구용 스크립트와 3D 작업대는 이전 연구 링크도 읽을 수 있다.
+- 과거 대상 정보가 없는 검사는 기존 등록 이력을 유지한다. 미등록 건은 `LEGACY_REQUIRES_IMPORT`로 분리한다. 실제 검토 대상으로 확인한 건만 [수동 가져오기](review-store.md)로 등록한다. 손상되거나 잘못된 대상 파일은 수동으로 지우지 않는다.
+
 ## 등록 상태와 재시도
 
 | `review_registration.status` | 의미 | 처리 |
 | --- | --- | --- |
 | `REGISTERED` | 동일 결과가 검토 DB에 등록됨 | UI 새로고침 후 확인 |
+| `EXCLUDED` | 연구 전용, 다른 저장소 대상, 미등록 과거 검사 | 자동 등록 제외 사유 확인 |
 | `PENDING` | 아직 미등록 또는 DB 접근 실패 | DB 상태 확인 후 같은 검사 ID 재등록 |
 | `BLOCKED` | 파일 누락·해시 불일치·ID 충돌 등 | 원본 보존, 원인 확인; 임의 삭제·덮어쓰기 금지 |
 
@@ -84,7 +102,7 @@ $inspectionId = $inspection.inspection_id
 Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/v1/inspections/$inspectionId/review-registration"
 ```
 
-등록 API는 성공 200, DB 접근 실패 503, 파일·ID 충돌 409를 반환한다. 모델 추론은 실행하지 않는다. 동일 결과를 여러 번 재등록해도 검사 행과 사람 검토 이력을 복제하거나 초기화하지 않는다.
+등록 API는 성공 200, DB 접근 실패 503, 파일·ID 충돌 또는 등록 제외 409를 반환한다. 모델 추론은 실행하지 않는다. 동일 결과를 여러 번 재등록해도 검사 행과 사람 검토 이력을 복제하거나 초기화하지 않는다.
 
 서버를 열지 않고 재등록하려면:
 
@@ -98,7 +116,7 @@ Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/v1/inspections/$inspe
 
 - 과거 MVTec PatchCore 평가 JSON에는 `ground_truth_threshold`가 없을 수 있다. 당시 uint8 정답 마스크의 `> 0`은 현재 `>= 1`과 같으므로, 기존 탐색/사전등록 MVTec 프로토콜에서 이 항목만 누락된 경우 비교 시 기본값 1을 적용한다. 원본 JSON·TOML·해시와 모델 경고선은 수정하지 않는다. 명시된 값의 불일치, 다른 필드 차이, Real-IAD에는 이 예외를 적용하지 않는다.
 
-- API 시작 시 출력 루트의 정규 UUID 이름을 가진 기존 항목을 순회해 재등록한다. `healthz.review_registration.startup_recovery`에 성공·대기·차단 건수를 표시한다. 이는 시작 시점 집계이며 실시간 대기 건수가 아니다.
+- API 시작 시 출력 루트의 정규 UUID 항목 중 현재 DB를 대상으로 지정한 검사만 자동으로 등록한다. `healthz.review_registration.startup_recovery`에 성공·대기·차단·제외 건수를 표시한다. 이는 시작 시점 집계이며 실시간 대기 건수가 아니다.
 - 완성된 검사 폴더가 복구의 근거다. 별도 백그라운드 자동 재시도 작업은 없다. DB가 다시 사용 가능해지면 같은 ID 재등록 또는 API 재시작으로 복구한다.
 - 등록 도중 서버가 종료되어도 DB의 트랜잭션과 반복 등록 검사로 중복을 방지한다. 중간에 깨진 파일은 자동 수리하거나 재추론하지 않는다.
 - 모든 기존 폴더의 무결성을 다시 확인하므로 자료가 많으면 시작 시간이 늘어난다.

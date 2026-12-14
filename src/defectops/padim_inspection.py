@@ -21,6 +21,7 @@ from PIL import Image, ImageDraw
 
 from defectops.evaluation_metrics import connected_components_4
 from defectops.history_provenance import resolve_commit_ancestry
+from defectops.review_target import write_target
 from defectops.manifest import canonical
 from defectops.padim_evaluation import load_evaluation_config
 from defectops.padim_experiment import (
@@ -757,6 +758,8 @@ def run_inspection(
             f"Inspection output already exists; choose a new --output: {output_path}"
         )
     output_path.mkdir(parents=True, exist_ok=False)
+    if hasattr(args, "review_target"):
+        write_target(output_path, args.review_target)
     started_at = datetime.now(timezone.utc)
     requested_input_path = args.input.resolve()
     try:

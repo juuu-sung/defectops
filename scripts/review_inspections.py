@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
 from datetime import date
 from pathlib import Path
@@ -25,7 +26,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Local SQLite file; never commit or sync the live database through Git",
     )
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("init", help="Create the local database schema")
+    commands.add_parser("init", help="Create a review DB or explicitly upgrade a verified legacy schema")
     importing = commands.add_parser("import", help="Verify and register one copied bundle")
     importing.add_argument("--bundle", type=Path, required=True)
     commands.add_parser("list", help="List registered inspections")
@@ -161,7 +162,7 @@ def main(argv: list[str] | None = None) -> int:
             result = {"history": store.mock_ticket_history(args.inspection_id)}
         else:
             result = store.sanitized_mock_ticket_summary(args.inspection_id)
-    except (FileNotFoundError, KeyError, OSError, ValueError) as exc:
+    except (KeyError, OSError, ValueError, sqlite3.Error) as exc:
         print(f"ERROR: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
     print(json.dumps(result, ensure_ascii=False, indent=2))

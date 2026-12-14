@@ -29,7 +29,7 @@ GPU와 CPU를 대조한 검사 링크에서는 **GPU · CPU 비교**로 두 장�
 
 과거 실험의 지도를 다시 열려면 해당 장비의 `artifacts/inspections/`와 `artifacts/analyses/`에 저장된 검사·비교 자료가 필요합니다. 점수 실험은 해당 실험 폴더의 `per-image.csv`에서 `trial_gallery_url`, 면적 실험은 `comparison_url`을 여세요. 공개 저장소에서는 사진별 수치와 각 기준의 판정을 바로 볼 수 있습니다. [사진별 CPU·GPU 비교표](../../reports/transistor-inspection-100/per-image.csv)
 
-원본·지도·검사 JSON은 모델이 실행된 컴퓨터의 `artifacts/inspections/<검사 ID>/`에 저장됩니다. Mac 실행 예시는 `--no-review-registration`을 사용해 시연 검사를 SQLite 검토 목록에 자동 등록하지 않습니다. 등록이 켜진 API에 연결하면 결과에 그 API의 등록 상태가 표시됩니다.
+원본·지도·검사 JSON은 모델이 실행된 컴퓨터의 검토용 `artifacts/inspections/<검사 ID>/` 또는 연구용 `artifacts/inspections/research/<검사 ID>/`에 저장됩니다. Mac 실행 예시는 `--no-review-registration`을 사용해 시연 검사를 SQLite 검토 목록에 자동 등록하지 않습니다. 등록이 켜진 API에 연결하면 결과에 그 API의 등록 상태가 표시됩니다.
 
 ## 합성 시연 약 3분 동안 체험하기
 

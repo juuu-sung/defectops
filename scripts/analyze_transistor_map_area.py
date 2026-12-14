@@ -14,6 +14,7 @@ from PIL import Image, ImageChops, ImageDraw, ImageFilter
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from defectops.evaluation_metrics import confusion_counts
+from defectops.review_target import RESEARCH, read_target
 from defectops.manifest import checksum, verify_manifest
 
 ART = ROOT / "artifacts"
@@ -74,7 +75,11 @@ def make_overlay(original_path, mask, output_path):
 def review_case(row, identifier, raw_map, directory, evaluation, pixel_threshold):
     if not re.fullmatch("[a-f0-9]{32}", identifier):
         raise ValueError("Invalid inspection identifier")
-    source = ART / "inspections" / identifier
+    source = ART / "inspections" / RESEARCH / identifier
+    if not source.exists():
+        source = ART / "inspections" / identifier
+    if read_target(source) not in (None, RESEARCH):
+        raise ValueError("Cannot use a review inspection as a research case")
     record = read_json(source / "inspection.json")
     assets = record["artifacts"]
     if not (record["inspection_id"] == identifier and record["status"] == "completed" and

@@ -56,7 +56,7 @@ def setup(tmp_path):
             raise RuntimeError('synthetic runtime failure')
         return record
 
-    state.app = lambda: create_app(fit, evaluation, output_root=root, review_database=db,
+    state.app = lambda database=db, output=root: create_app(fit, evaluation, output_root=output, review_database=database,
                                    runtime_loader=loader, inspection_runner=runner)
     return state
 
@@ -165,7 +165,7 @@ def test_partial_and_linked_bundles_not_silently_registered(setup,tmp_path):
     linked=setup.root/uuid4().hex;linked.symlink_to(external,target_is_directory=True)
     registration=ReviewRegistration(setup.root,setup.db)
     registration.initialize()
-    assert registration.reconcile()=={'REGISTERED':0,'PENDING':0,'BLOCKED':2}
+    assert registration.reconcile()=={'REGISTERED':0,'PENDING':0,'BLOCKED':2,'EXCLUDED':0}
     assert not registration.store.list_inspections()
 
 
@@ -200,3 +200,97 @@ def test_server_launcher_enables_registration_unless_explicitly_disabled():
         assert create.call_args.kwargs['review_database'].name=='reviews.sqlite3'
         main(['--fit-run','fit','--evaluation','evaluation','--no-review-registration'])
         assert create.call_args.kwargs['review_database'] is None
+
+
+@pytest.mark.parametrize("payload", [b"alert", b"bad", b"crash", b"oversize"])
+def test_research_does_not_become_review_work_on_restart_even_in_shared_root(setup, payload):
+    with TestClient(setup.app(None)) as client:
+        response = post(client, payload, **({"content-length": str(51*1024*1024)} if payload == b"oversize" else {}))
+        ident = response.json()["inspection_id"]
+        assert "review_registration" not in response.json()
+    bundle = setup.root / ident
+    assert json.loads((bundle / "review-target.json").read_text())["store_id"] is None
+    with TestClient(setup.app()) as client:
+        assert client.get("/healthz").json()["review_registration"]["startup_recovery"]["EXCLUDED"] == 1
+        response = client.post(f"/v1/inspections/{ident}/review-registration")
+        assert response.status_code == 409 and response.json()["reason"] == "RESEARCH_ONLY"
+    store = ReviewStore(setup.db)
+    with pytest.raises(ValueError, match="Research-only"):
+        store.register(bundle)
+    assert not store.list_inspections()
+
+
+def test_pending_work_only_recovered_by_original_store(setup, tmp_path):
+    with TestClient(setup.app()) as client:
+        with patch.object(ReviewStore, "register", side_effect=sqlite3.OperationalError("locked")):
+            data = post(client).json()
+            ident = data["inspection_id"]
+            assert data["review_registration"]["status"] == "PENDING"
+    other_db = tmp_path / "other.db"
+    with TestClient(setup.app(other_db)) as client:
+        assert client.get("/healthz").json()["review_registration"]["startup_recovery"]["EXCLUDED"] == 1
+        assert client.post(f"/v1/inspections/{ident}/review-registration").status_code == 409
+    with pytest.raises(ValueError, match="not addressed"):
+        ReviewStore(other_db).register(setup.root / ident)
+    assert not ReviewStore(other_db).list_inspections()
+    with TestClient(setup.app()) as client:
+        assert client.get("/healthz").json()["review_registration"]["startup_recovery"]["REGISTERED"] == 1
+    assert setup.calls == 1
+    assert len(ReviewStore(setup.db).list_inspections()) == 1
+
+
+def test_unmarked_legacy_needs_explicit_import_and_invalid_marker_is_blocked(setup):
+    with TestClient(setup.app(None)) as client:
+        ids = [post(client).json()["inspection_id"] for _ in range(2)]
+    legacy, damaged = (setup.root / i for i in ids)
+    (legacy / "review-target.json").unlink()
+    (damaged / "review-target.json").write_text('{"version":1}')
+    with TestClient(setup.app()) as client:
+        assert client.get("/healthz").json()["review_registration"]["startup_recovery"] == {
+            "REGISTERED": 0, "BLOCKED": 1, "EXCLUDED": 1, "PENDING": 0}
+        assert client.post(f"/v1/inspections/{ids[0]}/review-registration").status_code == 409
+        assert not ReviewStore(setup.db).list_inspections()
+        ReviewStore(setup.db).register(legacy)
+    with TestClient(setup.app()) as client:
+        assert client.get("/healthz").json()["review_registration"]["startup_recovery"]["REGISTERED"] == 1
+    assert len(ReviewStore(setup.db).list_inspections()) == 1
+
+
+def test_default_research_directory_preserves_old_gallery_and_is_not_recovered(setup, tmp_path):
+    api_file = tmp_path / "src/defectops/inspection_api.py"
+    root = tmp_path / "artifacts/inspections"
+    (tmp_path / "artifacts").mkdir()
+    setup.root.rename(root)
+    (tmp_path / "fit").rename(tmp_path / "artifacts/runs")
+    (tmp_path / "evaluation").rename(tmp_path / "artifacts/evaluations")
+    # Use a model-free boundary failure to exercise actual default path selection.
+    model = SimpleNamespace(fit_config={"model":"patchcore"})
+    def app(db):
+        with patch("defectops.inspection_api.__file__", str(api_file)):
+            return create_app(tmp_path/"artifacts/runs", tmp_path/"artifacts/evaluations",
+                              review_database=db, runtime_loader=lambda *_:model)
+    with TestClient(app(None)) as client:
+        ident = post(client, **{"content-type":"text/plain"}).json()["inspection_id"]
+        assert (root / "research" / ident / "inspection.json").exists()
+        old = root / uuid4().hex
+        old.mkdir()
+        (old / "inspection.json").write_text(json.dumps({"inspection_id":old.name}))
+        assert client.get(f"/v1/inspections/{old.name}").status_code == 200
+    with TestClient(app(setup.db)) as client:
+        assert client.get(f"/v1/inspections/{ident}").status_code == 404
+        assert not ReviewStore(setup.db).list_inspections()
+
+
+def test_cli_preview_lists_outstanding_and_excluded_ids_without_writing(setup, capsys):
+    from scripts.register_api_inspection import main
+    with TestClient(setup.app()) as client:
+        with patch.object(ReviewStore, "register", side_effect=sqlite3.OperationalError("locked")):
+            pending = post(client).json()["inspection_id"]
+    with TestClient(setup.app(None)) as client:
+        research = post(client).json()["inspection_id"]
+    before = setup.db.read_bytes()
+    assert main(["--preview", "--review-db", str(setup.db), "--output-root", str(setup.root)]) == 0
+    records = json.loads(capsys.readouterr().out)
+    assert {r["inspection_id"]: r["status"] for r in records} == {pending: "PENDING", research: "EXCLUDED"}
+    assert setup.db.read_bytes() == before
+    assert not ReviewStore(setup.db).list_inspections()
