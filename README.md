@@ -121,6 +121,8 @@ flowchart LR
 - **Inspection.** A single local [FastAPI worker](src/defectops/inspection_api.py) loads the transistor model once. It saves the image, score, threshold, map, and model identifiers. If registration fails, retry registration with the same inspection ID.
 - **Human review.** The [review store](src/defectops/review_store.py) verifies file hashes and appends revisions. Each mock ticket links to the exact review, standard operating procedure (SOP) text, and approved draft. Editing a review requires fresh approval. Reviewer names are self-reported and tickets stay local.
 
+**Upgrading an existing review database.** [Back up and explicitly upgrade](docs/api-review-integration.md#검토-db-확인과-명시적-이관) v1–v3 stores before opening them. Research-only results stay out of the review queue. If two tabs edit the same revision, the second writer must inspect the newer opinion before saving. A repeated review submission does not create another revision.
+
 A [Windows GPU run](docs/api-review-integration.md) confirmed automatic registration, a saved review, and an SOP link after a browser refresh for one image. A [separate manually imported case](reports/local-review-to-mock-ticket-demo-v1.md) reached approval and mock ticket creation.
 
 ## Documentation

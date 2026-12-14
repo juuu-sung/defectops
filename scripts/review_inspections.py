@@ -37,6 +37,7 @@ def build_parser() -> argparse.ArgumentParser:
     review = commands.add_parser("review", help="Append a human observation")
     review.add_argument("--inspection-id", required=True)
     review.add_argument("--expected-revision", type=int, required=True)
+    review.add_argument("--request-id", help="Reuse this 32-character UUID hex value for a retry")
     review.add_argument("--reviewer", required=True)
     review.add_argument("--verdict", choices=sorted(HUMAN_VERDICTS), required=True)
     review.add_argument("--note", required=True)
@@ -107,6 +108,7 @@ def main(argv: list[str] | None = None) -> int:
             result = store.add_review(
                 args.inspection_id,
                 expected_revision=args.expected_revision,
+                request_id=args.request_id,
                 reviewer=args.reviewer,
                 human_verdict=args.verdict,
                 note=args.note,

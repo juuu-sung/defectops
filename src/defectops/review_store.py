@@ -115,6 +115,14 @@ def validate_bundle(bundle_path: Path) -> tuple[dict[str, Any], str]:
     return record, checksum(record_path)
 
 
+class ReviewConflict(ValueError):
+    """The author has not seen the current review revision."""
+
+
+class UnchangedReview(ValueError):
+    """The latest reviewer, verdict and observation are identical."""
+
+
 class ReviewStore:
     """Register immutable inspection snapshots; append human observations separately."""
 
@@ -127,6 +135,12 @@ class ReviewStore:
             raise ValueError("Review database changed while open")
         self._store_id = store_id
         return store_id
+
+    @property
+    def store_id(self) -> str:
+        if self._store_id is None:
+            raise ValueError("Review database is not open")
+        return self._store_id
 
     def _connect(self, *, write: bool = False) -> sqlite3.Connection:
         if not self.database_path.is_file():
@@ -163,7 +177,7 @@ class ReviewStore:
     def validate(self) -> str:
         """Check an existing store without creating, upgrading or repairing it."""
         self._connect().close()
-        return self._store_id
+        return self.store_id
 
     def register(self, bundle_path: Path, *, require_target: bool = False) -> dict[str, Any]:
         record, record_sha256 = validate_bundle(bundle_path)
@@ -259,7 +273,13 @@ class ReviewStore:
         reviewer: str,
         human_verdict: str,
         note: str,
+        request_id: str | None = None,
     ) -> dict[str, Any]:
+        """Append once per submission, even across concurrent clients and restarts."""
+        if request_id is not None and (
+            not isinstance(request_id, str) or not re.fullmatch(r"[0-9a-f]{32}", request_id)
+        ):
+            raise ValueError("request_id must contain 32 lowercase hexadecimal characters")
         if isinstance(expected_revision, bool) or not isinstance(expected_revision, int) or expected_revision < 0:
             raise ValueError("expected_revision must be a nonnegative integer")
         if not isinstance(reviewer, str) or not isinstance(note, str):
@@ -284,12 +304,33 @@ class ReviewStore:
             _, current_sha256 = validate_bundle(Path(row["bundle_path"]))
             if current_sha256 != row["inspection_json_sha256"]:
                 raise ValueError("Registered inspection JSON was changed after import")
-            current_revision = connection.execute(
-                "SELECT COALESCE(MAX(revision), 0) FROM review_events WHERE inspection_id = ?",
+            # The event already stores the normalized payload. A separate immutable
+            # link lets a delayed retry retrieve that event without copying notes.
+            if request_id is not None:
+                saved = connection.execute(
+                    """SELECT inspection_id, revision, reviewer, human_verdict, note, recorded_at
+                       FROM review_requests JOIN review_events USING(event_id)
+                       WHERE request_id = ?""",
+                    (request_id,),
+                ).fetchone()
+                if saved is not None:
+                    if (saved["inspection_id"] != inspection_id or saved["revision"] != expected_revision + 1
+                            or (saved["reviewer"], saved["human_verdict"], saved["note"])
+                            != (reviewer, human_verdict, note)):
+                        raise ValueError("Review request ID already used for a different submission")
+                    return dict(saved, automatic_pass_allowed=False)
+            latest = connection.execute(
+                """SELECT revision, reviewer, human_verdict, note FROM review_events
+                   WHERE inspection_id = ? ORDER BY revision DESC LIMIT 1""",
                 (inspection_id,),
-            ).fetchone()[0]
+            ).fetchone()
+            current_revision = latest["revision"] if latest else 0
             if current_revision != expected_revision:
-                raise ValueError(f"Review revision conflict: current revision is {current_revision}")
+                raise ReviewConflict(f"Review revision conflict: current revision is {current_revision}")
+            if latest and (latest["reviewer"], latest["human_verdict"], latest["note"]) == (
+                reviewer, human_verdict, note
+            ):
+                raise UnchangedReview("Review is identical to the latest revision")
             event = {
                 "inspection_id": inspection_id,
                 "revision": current_revision + 1,
@@ -299,7 +340,7 @@ class ReviewStore:
                 "recorded_at": _utc_now(),
                 "automatic_pass_allowed": False,
             }
-            connection.execute(
+            cursor = connection.execute(
                 """INSERT INTO review_events
                    (inspection_id, revision, reviewer, human_verdict, note, recorded_at)
                    VALUES (?, ?, ?, ?, ?, ?)""",
@@ -312,6 +353,11 @@ class ReviewStore:
                     event["recorded_at"],
                 ),
             )
+            if request_id is not None:
+                connection.execute(
+                    "INSERT INTO review_requests(request_id, event_id) VALUES (?, ?)",
+                    (request_id, cursor.lastrowid),
+                )
             return event
 
     def review_history(self, inspection_id: str) -> list[dict[str, Any]]:

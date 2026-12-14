@@ -55,7 +55,7 @@ python3 -m http.server 8791 --bind 127.0.0.1 --directory output/defectops-inspec
 
 ![동일 장비에서 GPU 검사 결과를 자동 등록하고 사람 검토·SOP·승인·모의 티켓으로 연결하는 구조](docs/assets/inspection-workflow.svg)
 
-검사 API가 같은 장비의 검토 DB에 결과를 자동 등록합니다. DB 등록 실패 시 산출물을 보존하고 같은 검사 ID로 재등록할 수 있습니다.
+검사 API가 같은 장비의 검토 DB에 결과를 자동 등록합니다. DB 등록 실패 시 산출물을 보존하고 같은 검사 ID로 재등록할 수 있습니다. 연구용 결과는 자동 등록 대상에서 제외합니다. v1~v3 검토 DB는 [백업 후 직접 이관](docs/api-review-integration.md#검토-db-확인과-명시적-이관)해야 합니다. 두 창에서 같은 의견을 수정하면 최신 개정을 확인한 뒤 저장할 수 있고 동일 제출은 한 번만 기록합니다.
 
 **연구실 Windows GPU에서 실제 이미지 1건의 검사 → 자동 등록 → 검토 의견 저장 → 모의 SOP 근거 연결을 확인했습니다.** 실행자의 확인에 따르면 `REGISTERED` 응답과 이미지 표시가 정상 동작했고, 검토 revision 1과 SOP 연결이 브라우저 새로고침 후에도 유지됐습니다. 이번 연결 사례의 승인·티켓 발행과 서버 재시작 후 복구는 아직 확인 전입니다. [확인 범위·실행·복구 방법](docs/api-review-integration.md)
 
