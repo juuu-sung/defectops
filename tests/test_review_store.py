@@ -417,15 +417,21 @@ class ReviewStoreTests(unittest.TestCase):
             note="Visible anomaly.",
         )
         with sqlite3.connect(self.store.database_path) as connection:
+            # Reconstruct the actual v1 schema, with no later workflow tables.
+            for table in ("review_requests", "review_metadata", "mock_ticket_events",
+                          "action_approval_events", "action_draft_events"):
+                connection.execute(f"DROP TABLE {table}")
+            connection.execute("PRAGMA application_id = 0")
             connection.execute("DROP TRIGGER sop_evidence_events_no_update")
             connection.execute("DROP TRIGGER sop_evidence_events_no_delete")
             connection.execute("DROP TABLE sop_evidence_events")
             connection.execute("PRAGMA user_version = 1")
+        self.store = ReviewStore(self.store.database_path)
         self.store.initialize()
         self.assertEqual(len(self.store.review_history("inspection-1")), 1)
         self.assertEqual(self.store.sop_evidence_history("inspection-1"), [])
         with sqlite3.connect(self.store.database_path) as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 3)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 4)
 
     def test_schema_two_database_migrates_to_mock_ticket_workflow(self):
         bundle, _ = self.make_bundle()
@@ -445,6 +451,9 @@ class ReviewStoreTests(unittest.TestCase):
             result=self.mock_sop_result(),
         )
         with sqlite3.connect(self.store.database_path) as connection:
+            connection.execute("DROP TABLE review_requests")
+            connection.execute("DROP TABLE review_metadata")
+            connection.execute("PRAGMA application_id = 0")
             connection.execute("DROP TRIGGER action_draft_events_no_update")
             connection.execute("DROP TRIGGER action_draft_events_no_delete")
             connection.execute("DROP TRIGGER action_approval_events_no_update")
@@ -455,6 +464,7 @@ class ReviewStoreTests(unittest.TestCase):
             connection.execute("DROP TABLE action_approval_events")
             connection.execute("DROP TABLE action_draft_events")
             connection.execute("PRAGMA user_version = 2")
+        self.store = ReviewStore(self.store.database_path)
         self.store.initialize()
         self.assertEqual(len(self.store.review_history("inspection-1")), 1)
         self.assertEqual(len(self.store.sop_evidence_history("inspection-1")), 1)
@@ -463,7 +473,7 @@ class ReviewStoreTests(unittest.TestCase):
         )
         self.assertEqual(draft["status"], "recorded")
         with sqlite3.connect(self.store.database_path) as connection:
-            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 3)
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 4)
 
 
 if __name__ == "__main__":

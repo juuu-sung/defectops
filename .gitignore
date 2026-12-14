@@ -26,3 +26,12 @@ dist/
 *.pth
 *.ckpt
 *.onnx
+
+# Local workspaces, historical Git backups and generated deliverables.
+/public-dev/
+/tmp/
+/output/history-privacy-trial-*/
+/output/pdf/
+/output/prompts/
+/output/*.zip
+*.bundle

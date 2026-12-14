@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import io
 import os
+import sqlite3
 import sys
 from datetime import date, datetime
 from pathlib import Path
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -15,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import streamlit as st
 
 from defectops.mock_sop import DEFECT_LABELS, find_mock_sop, load_mock_catalog
-from defectops.review_store import ReviewStore
+from defectops.review_store import ReviewConflict, ReviewStore, UnchangedReview
 from defectops.review_ui_data import load_review_case
 
 
@@ -100,7 +102,7 @@ def _render_mock_workflow(store: ReviewStore, inspection_id: str, item: dict) ->
                 )
                 st.session_state[f"saved_message_{inspection_id}"] = "모의 조치 초안을 저장했습니다."
                 st.rerun()
-            except (FileNotFoundError, KeyError, OSError, ValueError) as exc:
+            except (KeyError, OSError, ValueError, sqlite3.Error) as exc:
                 st.error(f"모의 조치 초안 저장 실패: {exc}")
         return
 
@@ -148,7 +150,7 @@ def _render_mock_workflow(store: ReviewStore, inspection_id: str, item: dict) ->
                 )
                 st.session_state[f"saved_message_{inspection_id}"] = "모의 승인 상태를 저장했습니다."
                 st.rerun()
-            except (FileNotFoundError, KeyError, OSError, ValueError) as exc:
+            except (KeyError, OSError, ValueError, sqlite3.Error) as exc:
                 st.error(f"모의 승인 상태 저장 실패: {exc}")
         return
 
@@ -186,7 +188,7 @@ def _render_mock_workflow(store: ReviewStore, inspection_id: str, item: dict) ->
                 )
                 st.session_state[f"saved_message_{inspection_id}"] = "로컬 모의 티켓을 발행했습니다."
                 st.rerun()
-            except (FileNotFoundError, KeyError, OSError, ValueError) as exc:
+            except (KeyError, OSError, ValueError, sqlite3.Error) as exc:
                 st.error(f"로컬 모의 티켓 발행 실패: {exc}")
         return
 
@@ -200,6 +202,92 @@ def _render_mock_workflow(store: ReviewStore, inspection_id: str, item: dict) ->
         st.json(ticket["payload"])
 
 
+def _review_editor(store: ReviewStore, item: dict) -> None:
+    """Remember the revision seen when the form opened, across Streamlit reruns."""
+    inspection_id = item["inspection_id"]
+    current = item["review_revision"]
+    key = f"review_editor_{store.store_id}_{inspection_id}"
+    if key not in st.session_state:
+        st.session_state[key] = {"base": current, "request": uuid4().hex}
+    editor = st.session_state[key]
+    request_id = editor["request"]
+    stale = editor["base"] != current
+    if stale:
+        st.warning(
+            f"작성 중 검토 의견이 변경됐습니다. 작성 기준은 개정 {editor['base']}이고 "
+            f"현재는 개정 {current}입니다. 입력 내용은 유지됩니다."
+        )
+        if item["latest_review"]:
+            st.text("최신 관찰 근거 · " + item["latest_review"]["note"])
+        st.caption("최신 의견을 확인하고 아래에서 작성 기준을 갱신한 뒤 다시 저장하세요.")
+    verdicts = list(VERDICT_LABELS)
+    with st.form(f"review_form_{request_id}"):
+        reviewer = st.text_input("검토자 표기", value=editor.get("reviewer", ""),
+                                 max_chars=80, key=f"reviewer_{request_id}")
+        verdict = st.selectbox(
+            "화면에서 확인한 내용",
+            options=verdicts,
+            index=verdicts.index(editor["verdict"]) if editor.get("verdict") else None,
+            placeholder="판정을 선택하세요",
+            format_func=lambda value: VERDICT_LABELS.get(value, "판정을 선택하세요"),
+            key=f"verdict_{request_id}",
+        )
+        note = st.text_area("관찰 근거", value=editor.get("note", ""),
+                            max_chars=2000, key=f"note_{request_id}")
+        acknowledged = st.checkbox(
+            "이 의견이 자동 합격·결함 원인 확정이 아님을 확인했습니다.",
+            value=editor.get("acknowledged", False),
+            key=f"acknowledged_{request_id}",
+        )
+        submitted = st.form_submit_button("검토 의견 저장", type="primary", key=f"save_{request_id}")
+        # The button also names the version shown on screen. A newer intervening
+        # review cannot silently become the version the author has acknowledged.
+        refresh = stale and st.form_submit_button(
+            f"개정 {current} 확인 후 입력 유지", key=f"refresh_{request_id}_{current}"
+        )
+
+    if not submitted and not refresh:
+        return
+    draft = {"reviewer": reviewer, "verdict": verdict, "note": note}
+    if refresh:
+        st.session_state[key] = dict(draft, base=current, request=uuid4().hex)
+        st.rerun()
+    if not acknowledged or verdict is None:
+        st.error("판정을 선택하고 확인 항목에 동의해야 저장할 수 있습니다.")
+        return
+    try:
+        event = store.add_review(
+            inspection_id,
+            expected_revision=editor["base"],
+            request_id=request_id,
+            reviewer=reviewer,
+            human_verdict=verdict,
+            note=note,
+        )
+    except ReviewConflict:
+        if not stale:
+            # The competing commit happened after this run read the screen.
+            st.rerun()
+        return
+    except UnchangedReview:
+        st.info("최신 의견과 동일해 새 개정을 만들지 않았습니다.")
+        return
+    except sqlite3.OperationalError:
+        st.error("검토 DB에 저장할 수 없습니다. 입력을 유지했습니다. 잠금과 연결을 확인하고 다시 저장하세요.")
+        return
+    except (KeyError, OSError, ValueError, sqlite3.Error) as exc:
+        st.error(f"검토 저장 실패: {exc}")
+        return
+
+    st.session_state[key] = dict(
+        draft, base=event["revision"], request=uuid4().hex, acknowledged=acknowledged
+    )
+    st.session_state[f"saved_message_{inspection_id}"] = (
+        f"검토 의견을 revision {event['revision']}로 기록했습니다."
+    )
+    st.rerun()
+
+
 def render() -> None:
     st.set_page_config(page_title="DefectOps · 작업자 검토", layout="wide")
     st.title("DefectOps 작업자 검토")
@@ -207,11 +295,9 @@ def render() -> None:
 
     store = ReviewStore(DB_PATH)
     try:
-        if DB_PATH.is_file():
-            store.initialize()
         rows = store.list_inspections()
-    except (FileNotFoundError, OSError, ValueError) as exc:
-        st.error("검토 저장소를 열 수 없습니다. 먼저 로컬 DB를 초기화하고 검사 산출물을 등록하세요.")
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        st.error("검토 DB를 열 수 없습니다. 경로와 잠금 상태를 확인하세요. 이전 검토 DB는 백업 후 명시적으로 이관하세요.")
         st.code(str(exc))
         return
     if not rows:
@@ -227,7 +313,7 @@ def render() -> None:
     )
     try:
         case = load_review_case(store, inspection_id)
-    except (FileNotFoundError, KeyError, OSError, ValueError) as exc:
+    except (KeyError, OSError, ValueError, sqlite3.Error) as exc:
         st.error("산출물 무결성 검증에 실패했습니다. 이미지 표시와 검토 저장을 중단합니다.")
         st.code(str(exc))
         return
@@ -291,41 +377,7 @@ def render() -> None:
         st.info("아직 사람이 기록한 검토 의견이 없습니다.")
     st.caption("이 기록은 화면 관찰 의견입니다. 모델 결과를 덮어쓰거나 제품을 자동 합격 처리하지 않습니다.")
 
-    with st.form(f"review_form_{inspection_id}"):
-        reviewer = st.text_input("검토자 표기", max_chars=80, key=f"reviewer_{inspection_id}")
-        verdict = st.selectbox(
-            "화면에서 확인한 내용",
-            options=list(VERDICT_LABELS),
-            index=None,
-            placeholder="판정을 선택하세요",
-            format_func=lambda value: VERDICT_LABELS.get(value, "판정을 선택하세요"),
-            key=f"verdict_{inspection_id}",
-        )
-        note = st.text_area("관찰 근거", max_chars=2000, key=f"note_{inspection_id}")
-        acknowledged = st.checkbox(
-            "이 의견이 자동 합격·결함 원인 확정이 아님을 확인했습니다.",
-            key=f"acknowledged_{inspection_id}",
-        )
-        submitted = st.form_submit_button("검토 의견 저장", type="primary")
-
-    if submitted:
-        if not acknowledged or verdict is None:
-            st.error("판정을 선택하고 확인 항목에 동의해야 저장할 수 있습니다.")
-        else:
-            try:
-                event = store.add_review(
-                    inspection_id,
-                    expected_revision=item["review_revision"],
-                    reviewer=reviewer,
-                    human_verdict=verdict,
-                    note=note,
-                )
-                st.session_state[f"saved_message_{inspection_id}"] = (
-                    f"검토 의견을 revision {event['revision']}로 기록했습니다."
-                )
-                st.rerun()
-            except (FileNotFoundError, KeyError, OSError, ValueError) as exc:
-                st.error(f"검토 저장 실패: {exc}")
+    _review_editor(store, item)
 
     st.subheader("검토 이력")
     for event in store.review_history(inspection_id):
@@ -446,7 +498,7 @@ def render() -> None:
                 f"모의 SOP 근거를 검토 revision {event['review_revision']}에 연결했습니다."
             )
             st.rerun()
-        except (FileNotFoundError, KeyError, OSError, ValueError) as exc:
+        except (KeyError, OSError, ValueError, sqlite3.Error) as exc:
             st.error(f"모의 SOP 근거 연결 저장 실패: {exc}")
 
 

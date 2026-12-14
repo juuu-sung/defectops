@@ -54,7 +54,7 @@ artifacts/envs/patchcore-cpu/bin/python scripts/serve_patchcore.py \
   --no-review-registration --port 8000
 ```
 
-다른 터미널에서 `curl -sS http://127.0.0.1:8000/healthz`로 상태를 확인한다. `status`는 `ready`, `model`은 `patchcore`, `device`는 `cpu`, `fit_run_id`는 `patchcore-transistor-seed42`다. 시연 명령은 사진과 산출물을 Mac에 저장하고, SQLite 검토 목록 자동 등록은 끈다.
+다른 터미널에서 `curl -sS http://127.0.0.1:8000/healthz`로 상태를 확인한다. `status`는 `ready`, `model`은 `patchcore`, `device`는 `cpu`, `fit_run_id`는 `patchcore-transistor-seed42`다. 이 명령은 사진과 결과를 `artifacts/inspections/research/<검사 ID>/`에 저장하고 DB 등록에서 제외한다. v1~v3 검토 DB를 계속 사용하려면 [백업 후 이관](api-review-integration.md#검토-db-확인과-명시적-이관)을 먼저 한다.
 
 **4. 3D 작업대에서 검사한다.** 두 번째 터미널에서도 같은 프로젝트 루트에서 실행한다.
 

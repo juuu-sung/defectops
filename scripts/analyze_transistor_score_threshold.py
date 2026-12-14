@@ -15,6 +15,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from defectops.evaluation_metrics import confusion_counts
+from defectops.review_target import study_records
 from defectops.manifest import checksum, verify_manifest
 
 ART = ROOT / "artifacts"
@@ -145,7 +146,7 @@ def main():
     assert len(changed_normals) == after["cpu"]["fp"] - before["cpu"]["fp"] and len(recovered) == before["cpu"]["fn"]
     cases = []
     local = {}
-    for path in sorted((ART / "inspections").glob("*/inspection.json")):
+    for path in study_records(ART):
         r = read_json(path)
         if (r.get("status") == "completed" and r.get("environment", {}).get("device") == "cpu"
                 and r["trace"]["checkpoint_sha256"] == checkpoint and r["trace"]["evaluation_id"] == evaluation["evaluation_id"]):

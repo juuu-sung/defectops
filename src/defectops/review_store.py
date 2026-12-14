@@ -13,7 +13,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+from defectops import review_schema
 from defectops.padim_experiment import checksum, read_json
+from defectops.review_target import RESEARCH, read_target
 
 
 ARTIFACT_NAMES = {
@@ -113,170 +115,80 @@ def validate_bundle(bundle_path: Path) -> tuple[dict[str, Any], str]:
     return record, checksum(record_path)
 
 
+class ReviewConflict(ValueError):
+    """The author has not seen the current review revision."""
+
+
+class UnchangedReview(ValueError):
+    """The latest reviewer, verdict and observation are identical."""
+
+
 class ReviewStore:
     """Register immutable inspection snapshots; append human observations separately."""
 
     def __init__(self, database_path: Path):
         self.database_path = database_path.resolve()
+        self._store_id: str | None = None
 
-    def _connect(self) -> sqlite3.Connection:
+    def _bind(self, store_id: str) -> str:
+        if self._store_id is not None and self._store_id != store_id:
+            raise ValueError("Review database changed while open")
+        self._store_id = store_id
+        return store_id
+
+    @property
+    def store_id(self) -> str:
+        if self._store_id is None:
+            raise ValueError("Review database is not open")
+        return self._store_id
+
+    def _connect(self, *, write: bool = False) -> sqlite3.Connection:
         if not self.database_path.is_file():
             raise FileNotFoundError(f"Review database is not initialized: {self.database_path}")
-        connection = sqlite3.connect(self.database_path, timeout=5, isolation_level=None)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys = ON")
-        return connection
+        mode = "rw" if write else "ro"
+        connection = sqlite3.connect(
+            f"{self.database_path.as_uri()}?mode={mode}", uri=True, timeout=5, isolation_level=None
+        )
+        try:
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA foreign_keys = ON")
+            if write:
+                connection.execute("BEGIN IMMEDIATE")
+            self._bind(review_schema.validate(connection))
+            return connection
+        except Exception:
+            connection.close()
+            raise
 
     @contextmanager
     def _write(self) -> Iterator[sqlite3.Connection]:
-        connection = self._connect()
+        connection = self._connect(write=True)
         try:
-            connection.execute("BEGIN IMMEDIATE")
             yield connection
             connection.commit()
-        except Exception:
-            connection.rollback()
-            raise
         finally:
             connection.close()
 
-    def initialize(self) -> None:
-        self.database_path.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(self.database_path, timeout=5, isolation_level=None)
-        try:
-            connection.execute("PRAGMA foreign_keys = ON")
-            version = connection.execute("PRAGMA user_version").fetchone()[0]
-            if version not in (0, 1, 2, 3):
-                raise ValueError(f"Unsupported review database schema version: {version}")
-            connection.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS inspections (
-                    inspection_id TEXT PRIMARY KEY,
-                    bundle_path TEXT NOT NULL,
-                    inspection_json_sha256 TEXT NOT NULL,
-                    record_json TEXT NOT NULL,
-                    status TEXT NOT NULL CHECK(status IN ('completed', 'INSPECTION_FAILED')),
-                    model TEXT,
-                    model_decision TEXT,
-                    category TEXT,
-                    imported_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS review_events (
-                    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    inspection_id TEXT NOT NULL REFERENCES inspections(inspection_id),
-                    revision INTEGER NOT NULL CHECK(revision > 0),
-                    reviewer TEXT NOT NULL,
-                    human_verdict TEXT NOT NULL CHECK(
-                        human_verdict IN ('ANOMALY_VISIBLE', 'NO_ANOMALY_VISIBLE', 'UNCERTAIN')
-                    ),
-                    note TEXT NOT NULL,
-                    recorded_at TEXT NOT NULL,
-                    UNIQUE(inspection_id, revision)
-                );
-                CREATE TABLE IF NOT EXISTS sop_evidence_events (
-                    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    inspection_id TEXT NOT NULL,
-                    review_revision INTEGER NOT NULL CHECK(review_revision > 0),
-                    selected_by TEXT NOT NULL,
-                    defect_type TEXT NOT NULL CHECK(
-                        defect_type IN ('bent_lead', 'cut_lead', 'damaged_case', 'misplaced')
-                    ),
-                    document_id TEXT NOT NULL,
-                    document_revision INTEGER NOT NULL CHECK(document_revision > 0),
-                    catalog_sha256 TEXT NOT NULL,
-                    lookup_date TEXT NOT NULL,
-                    sources_json TEXT NOT NULL,
-                    recorded_at TEXT NOT NULL,
-                    UNIQUE(inspection_id, review_revision),
-                    FOREIGN KEY(inspection_id, review_revision)
-                        REFERENCES review_events(inspection_id, revision)
-                );
-                CREATE TABLE IF NOT EXISTS action_draft_events (
-                    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    inspection_id TEXT NOT NULL,
-                    review_revision INTEGER NOT NULL CHECK(review_revision > 0),
-                    created_by TEXT NOT NULL,
-                    title TEXT NOT NULL,
-                    action_text TEXT NOT NULL,
-                    recorded_at TEXT NOT NULL,
-                    UNIQUE(inspection_id, review_revision),
-                    FOREIGN KEY(inspection_id, review_revision)
-                        REFERENCES sop_evidence_events(inspection_id, review_revision)
-                );
-                CREATE TABLE IF NOT EXISTS action_approval_events (
-                    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    inspection_id TEXT NOT NULL,
-                    review_revision INTEGER NOT NULL CHECK(review_revision > 0),
-                    action_draft_event_id INTEGER NOT NULL UNIQUE
-                        REFERENCES action_draft_events(event_id),
-                    approver TEXT NOT NULL,
-                    decision TEXT NOT NULL CHECK(
-                        decision IN ('APPROVED_FOR_MOCK_TICKET', 'REJECTED')
-                    ),
-                    note TEXT NOT NULL,
-                    recorded_at TEXT NOT NULL,
-                    UNIQUE(inspection_id, review_revision),
-                    FOREIGN KEY(inspection_id, review_revision)
-                        REFERENCES action_draft_events(inspection_id, review_revision)
-                );
-                CREATE TABLE IF NOT EXISTS mock_ticket_events (
-                    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    ticket_id TEXT NOT NULL UNIQUE,
-                    inspection_id TEXT NOT NULL,
-                    review_revision INTEGER NOT NULL CHECK(review_revision > 0),
-                    approval_event_id INTEGER NOT NULL UNIQUE
-                        REFERENCES action_approval_events(event_id),
-                    issued_by TEXT NOT NULL,
-                    payload_json TEXT NOT NULL,
-                    payload_sha256 TEXT NOT NULL,
-                    recorded_at TEXT NOT NULL,
-                    UNIQUE(inspection_id, review_revision),
-                    FOREIGN KEY(inspection_id, review_revision)
-                        REFERENCES action_approval_events(inspection_id, review_revision)
-                );
-                CREATE TRIGGER IF NOT EXISTS inspections_no_update
-                    BEFORE UPDATE ON inspections BEGIN SELECT RAISE(ABORT, 'immutable inspection'); END;
-                CREATE TRIGGER IF NOT EXISTS inspections_no_delete
-                    BEFORE DELETE ON inspections BEGIN SELECT RAISE(ABORT, 'immutable inspection'); END;
-                CREATE TRIGGER IF NOT EXISTS review_events_no_update
-                    BEFORE UPDATE ON review_events BEGIN SELECT RAISE(ABORT, 'append-only review'); END;
-                CREATE TRIGGER IF NOT EXISTS review_events_no_delete
-                    BEFORE DELETE ON review_events BEGIN SELECT RAISE(ABORT, 'append-only review'); END;
-                CREATE TRIGGER IF NOT EXISTS sop_evidence_events_no_update
-                    BEFORE UPDATE ON sop_evidence_events
-                    BEGIN SELECT RAISE(ABORT, 'append-only SOP evidence'); END;
-                CREATE TRIGGER IF NOT EXISTS sop_evidence_events_no_delete
-                    BEFORE DELETE ON sop_evidence_events
-                    BEGIN SELECT RAISE(ABORT, 'append-only SOP evidence'); END;
-                CREATE TRIGGER IF NOT EXISTS action_draft_events_no_update
-                    BEFORE UPDATE ON action_draft_events
-                    BEGIN SELECT RAISE(ABORT, 'append-only action draft'); END;
-                CREATE TRIGGER IF NOT EXISTS action_draft_events_no_delete
-                    BEFORE DELETE ON action_draft_events
-                    BEGIN SELECT RAISE(ABORT, 'append-only action draft'); END;
-                CREATE TRIGGER IF NOT EXISTS action_approval_events_no_update
-                    BEFORE UPDATE ON action_approval_events
-                    BEGIN SELECT RAISE(ABORT, 'append-only action approval'); END;
-                CREATE TRIGGER IF NOT EXISTS action_approval_events_no_delete
-                    BEFORE DELETE ON action_approval_events
-                    BEGIN SELECT RAISE(ABORT, 'append-only action approval'); END;
-                CREATE TRIGGER IF NOT EXISTS mock_ticket_events_no_update
-                    BEFORE UPDATE ON mock_ticket_events
-                    BEGIN SELECT RAISE(ABORT, 'append-only mock ticket'); END;
-                CREATE TRIGGER IF NOT EXISTS mock_ticket_events_no_delete
-                    BEFORE DELETE ON mock_ticket_events
-                    BEGIN SELECT RAISE(ABORT, 'append-only mock ticket'); END;
-                PRAGMA user_version = 3;
-                """
-            )
-        finally:
-            connection.close()
+    def initialize(self) -> str:
+        if self._store_id is not None:
+            return self.validate()
+        return self._bind(review_schema.initialize(self.database_path))
 
-    def register(self, bundle_path: Path) -> dict[str, Any]:
+    def validate(self) -> str:
+        """Check an existing store without creating, upgrading or repairing it."""
+        self._connect().close()
+        return self.store_id
+
+    def register(self, bundle_path: Path, *, require_target: bool = False) -> dict[str, Any]:
         record, record_sha256 = validate_bundle(bundle_path)
         resolved_path = str(bundle_path.resolve(strict=True))
         inspection_id = record["inspection_id"]
         with self._write() as connection:
+            target = read_target(Path(resolved_path))
+            if target == RESEARCH or Path(resolved_path).parent.name == RESEARCH:
+                raise ValueError("Research-only inspections cannot enter the review database")
+            if (target is not None or require_target) and target != self._store_id:
+                raise ValueError("Inspection is not addressed to this review database")
             existing = connection.execute(
                 "SELECT bundle_path, inspection_json_sha256 FROM inspections WHERE inspection_id = ?",
                 (inspection_id,),
@@ -361,7 +273,13 @@ class ReviewStore:
         reviewer: str,
         human_verdict: str,
         note: str,
+        request_id: str | None = None,
     ) -> dict[str, Any]:
+        """Append once per submission, even across concurrent clients and restarts."""
+        if request_id is not None and (
+            not isinstance(request_id, str) or not re.fullmatch(r"[0-9a-f]{32}", request_id)
+        ):
+            raise ValueError("request_id must contain 32 lowercase hexadecimal characters")
         if isinstance(expected_revision, bool) or not isinstance(expected_revision, int) or expected_revision < 0:
             raise ValueError("expected_revision must be a nonnegative integer")
         if not isinstance(reviewer, str) or not isinstance(note, str):
@@ -386,12 +304,33 @@ class ReviewStore:
             _, current_sha256 = validate_bundle(Path(row["bundle_path"]))
             if current_sha256 != row["inspection_json_sha256"]:
                 raise ValueError("Registered inspection JSON was changed after import")
-            current_revision = connection.execute(
-                "SELECT COALESCE(MAX(revision), 0) FROM review_events WHERE inspection_id = ?",
+            # The event already stores the normalized payload. A separate immutable
+            # link lets a delayed retry retrieve that event without copying notes.
+            if request_id is not None:
+                saved = connection.execute(
+                    """SELECT inspection_id, revision, reviewer, human_verdict, note, recorded_at
+                       FROM review_requests JOIN review_events USING(event_id)
+                       WHERE request_id = ?""",
+                    (request_id,),
+                ).fetchone()
+                if saved is not None:
+                    if (saved["inspection_id"] != inspection_id or saved["revision"] != expected_revision + 1
+                            or (saved["reviewer"], saved["human_verdict"], saved["note"])
+                            != (reviewer, human_verdict, note)):
+                        raise ValueError("Review request ID already used for a different submission")
+                    return dict(saved, automatic_pass_allowed=False)
+            latest = connection.execute(
+                """SELECT revision, reviewer, human_verdict, note FROM review_events
+                   WHERE inspection_id = ? ORDER BY revision DESC LIMIT 1""",
                 (inspection_id,),
-            ).fetchone()[0]
+            ).fetchone()
+            current_revision = latest["revision"] if latest else 0
             if current_revision != expected_revision:
-                raise ValueError(f"Review revision conflict: current revision is {current_revision}")
+                raise ReviewConflict(f"Review revision conflict: current revision is {current_revision}")
+            if latest and (latest["reviewer"], latest["human_verdict"], latest["note"]) == (
+                reviewer, human_verdict, note
+            ):
+                raise UnchangedReview("Review is identical to the latest revision")
             event = {
                 "inspection_id": inspection_id,
                 "revision": current_revision + 1,
@@ -401,7 +340,7 @@ class ReviewStore:
                 "recorded_at": _utc_now(),
                 "automatic_pass_allowed": False,
             }
-            connection.execute(
+            cursor = connection.execute(
                 """INSERT INTO review_events
                    (inspection_id, revision, reviewer, human_verdict, note, recorded_at)
                    VALUES (?, ?, ?, ?, ?, ?)""",
@@ -414,6 +353,11 @@ class ReviewStore:
                     event["recorded_at"],
                 ),
             )
+            if request_id is not None:
+                connection.execute(
+                    "INSERT INTO review_requests(request_id, event_id) VALUES (?, ?)",
+                    (request_id, cursor.lastrowid),
+                )
             return event
 
     def review_history(self, inspection_id: str) -> list[dict[str, Any]]:

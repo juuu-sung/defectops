@@ -6,7 +6,7 @@
 의견 입력은 [로컬 작업자 화면](review-ui.md)에서도 가능하다. 인증된 다중 사용자 서비스나
 원격 연결은 아직 없다.
 
-2026-11-14: 같은 장비에서는 [API 자동 등록·재등록](api-review-integration.md)을 사용할 수 있다. 아래 수동 import는 다른 장비의 산출물을 가져오는 대안으로 유지한다.
+2026-11-14: 같은 장비에서는 [API 자동 등록·재등록](api-review-integration.md)을 사용할 수 있다. 아래 수동 import는 대상 표시가 없는 과거 검사 또는 수동 이관용 검사에만 사용한다. 연구 전용 결과와 다른 DB 전용 결과는 가져올 수 없다. v1~v3 DB는 먼저 [백업과 이관](api-review-integration.md#검토-db-확인과-명시적-이관) 절차를 따른다.
 
 ## 보존 규칙
 
@@ -56,6 +56,10 @@ python3 scripts/review_inspections.py review \
 python3 scripts/review_inspections.py history \
   --inspection-id 1977cc17d97c4c3f95d8cc2124e9285d
 ```
+
+입력한 의견을 전송한 직후 응답을 받지 못할 수 있다. UI는 제출마다 32자리 소문자 16진수 요청 ID를 생성한다. CLI에서는 선택적으로 `--request-id`를 지정할 수 있다. 첫 전송 전에 `python3 -c "import uuid; print(uuid.uuid4().hex)"`로 값을 한 번 만들고 같은 제출을 재시도할 때는 처음 사용한 값과 개정 번호를 그대로 전달한다.
+
+같은 요청 ID의 검사 ID·기준 개정·검토자·판정·근거가 모두 같으면 최초 결과를 돌려준다. 하나라도 다르면 거부한다. 별개의 의견에는 새 요청 ID를 사용한다. 직전 개정과 검토자·판정·근거가 같으면 새 개정이 생기지 않는다. 이 중복 방지는 사람이 작성한 의견에 적용되며 이미지 POST에는 적용되지 않는다.
 
 기본 DB는 `artifacts/review/reviews.sqlite3`다. DB와 원본 산출물은 모두 Git 제외 상태다.
 2026-09-17 실제 Windows bundle `1977cc17d97c4c3f95d8cc2124e9285d`를 ZIP으로 받아

@@ -20,6 +20,7 @@ from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
+from defectops.review_target import study_records
 from defectops.manifest import canonical, checksum, verify_manifest
 
 ART = ROOT / "artifacts"
@@ -90,7 +91,7 @@ def rule_decision(score, raw_map, rule):
 
 def existing_inspections(rule):
     matches = {}
-    for path in sorted((ART / "inspections").glob("*/inspection.json")):
+    for path in study_records(ART):
         r = json.loads(path.read_bytes())
         trace = r.get("trace", {})
         if (r.get("status") == "completed" and trace.get("checkpoint_sha256") == rule["checkpoint_sha256"]

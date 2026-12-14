@@ -1,0 +1,3 @@
+# Optional CPU saved-score audit only; not a model-training dependency.
+numpy==2.3.3
+scipy==1.16.2
